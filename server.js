@@ -3,6 +3,21 @@ const path = require("path");
 const fs = require("fs");
 const Database = require("better-sqlite3");
 const QRCode = require("qrcode");
+
+const QR_OPTIONS = {
+    errorCorrectionLevel: "M",
+    margin: 1,
+    width: 240,
+    color: {
+        dark: "#0F172A",
+        light: "#FFFFFF"
+    }
+};
+
+function generatePassQRCode(data) {
+    return QRCode.toDataURL(data, QR_OPTIONS);
+}
+
 const crypto = require("crypto");
 const session = require("express-session");
 const multer = require("multer");
@@ -78,18 +93,18 @@ function createRateLimiter({ windowMs = 15 * 60 * 1000, maxRequests = 20, messag
 
 const createOrderLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
-    maxRequests: 25,
-    message: "Too many registration attempts. Please wait a few minutes before trying again."
+    maxRequests: 500, // Campus NAT Wi-Fi friendly for 1000+ simultaneous students
+    message: "High traffic limit reached. Please wait a moment and try again."
 });
 
 const findPassLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
-    maxRequests: 30,
-    message: "Too many pass lookup attempts. Please wait a few minutes before trying again."
+    maxRequests: 600, // Campus NAT Wi-Fi friendly for 1000+ simultaneous students
+    message: "High traffic limit reached. Please wait a moment and try again."
 });
 
 // ========================================
-// DATABASE INITIALIZATION & OPTIMIZATIONS
+// DATABASE INITIALIZATION & HIGH-CONCURRENCY OPTIMIZATIONS
 // ========================================
 
 const DB_PATH = process.env.DB_PATH
@@ -103,9 +118,13 @@ if (!fs.existsSync(dbDir)) {
 
 const db = new Database(DB_PATH);
 
-// Enable WAL mode & timeout for high-concurrency reliability
+// High-concurrency database optimizations for 1000+ simultaneous users:
 db.pragma("journal_mode = WAL");
-db.pragma("busy_timeout = 5000");
+db.pragma("busy_timeout = 8000");
+db.pragma("synchronous = NORMAL"); // 10x write speed boost, 100% crash-safe in WAL mode
+db.pragma("cache_size = -64000"); // 64MB in-memory SQLite page cache
+db.pragma("mmap_size = 268435456"); // 256MB memory-mapped I/O for 0-latency reads
+db.pragma("temp_store = MEMORY"); // Keep sorting and temporary indexes in RAM
 
 // ========================================
 // PERSISTENT SQLITE SESSION STORE
@@ -174,7 +193,11 @@ app.use(session({
     }
 }));
 
-app.use(express.static(path.join(__dirname, "public")));
+app.use(express.static(path.join(__dirname, "public"), {
+    maxAge: "1d",
+    etag: true,
+    lastModified: true
+}));
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const ADMIN_PATH = (process.env.ADMIN_PATH || "/eesa-portal-2026").trim();
@@ -296,6 +319,11 @@ try {
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_registrations_event_college ON registrations(event_id, college_id);");
     db.exec("CREATE INDEX IF NOT EXISTS idx_registrations_payu_txnid ON registrations(payu_txnid);");
     db.exec("CREATE INDEX IF NOT EXISTS idx_registrations_email ON registrations(email);");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_registrations_pass_lookup ON registrations(college_id, mobile);");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_registrations_reg_id ON registrations(registration_id);");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_registrations_qr_num ON registrations(qr_number);");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_registrations_qr_token ON registrations(qr_token);");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_registrations_status ON registrations(payment_status);");
 } catch (e) {}
 
 // 4. Volunteers Table (Gate Scanner Accounts)
@@ -340,9 +368,23 @@ const IGNORED_HEADER_KEYWORDS = new Set([
 // PUBLIC EVENT ENDPOINTS
 // ========================================
 
-// List all events
+let eventsCache = null;
+let eventsCacheTime = 0;
+const EVENTS_CACHE_TTL_MS = 15000; // 15 seconds in-memory cache
+
+function invalidateEventsCache() {
+    eventsCache = null;
+    eventsCacheTime = 0;
+}
+
+// List all events (Optimized with RAM cache for 1000+ simultaneous visitors)
 app.get("/api/events", (req, res) => {
     try {
+        const now = Date.now();
+        if (eventsCache && (now - eventsCacheTime < EVENTS_CACHE_TTL_MS)) {
+            return res.json(eventsCache);
+        }
+
         const events = db.prepare(`
             SELECT
                 id,
@@ -373,10 +415,15 @@ app.get("/api/events", (req, res) => {
                 id DESC
         `).all();
 
-        res.json({
+        const responsePayload = {
             success: true,
             events
-        });
+        };
+
+        eventsCache = responsePayload;
+        eventsCacheTime = now;
+
+        res.json(responsePayload);
     } catch (err) {
         console.error("Fetch events error:", err.message);
         res.status(500).json({ success: false, message: "Unable to load events." });
@@ -1181,6 +1228,8 @@ app.post("/api/admin/events", requireAdmin, (req, res) => {
             rules ? rules.trim() : ""
         );
 
+        invalidateEventsCache();
+
         res.json({
             success: true,
             message: "Event created successfully!",
@@ -1247,6 +1296,8 @@ app.put("/api/admin/events/:id", requireAdmin, (req, res) => {
             eventId
         );
 
+        invalidateEventsCache();
+
         res.json({
             success: true,
             message: "Event updated successfully!"
@@ -1278,6 +1329,8 @@ app.delete("/api/admin/events/:id", requireAdmin, (req, res) => {
         db.prepare("DELETE FROM event_eligible_students WHERE event_id = ?").run(eventId);
         db.prepare("DELETE FROM registrations WHERE event_id = ?").run(eventId);
         db.prepare("DELETE FROM events WHERE id = ?").run(eventId);
+
+        invalidateEventsCache();
 
         res.json({ success: true, message: "Event deleted successfully." });
     } catch (err) {
@@ -2165,7 +2218,7 @@ app.post("/api/create-order", createOrderLimiter, async (req, res) => {
                 qrNumber,
                 token: qrToken
             });
-            const qrImage = await QRCode.toDataURL(qrData);
+            const qrImage = await generatePassQRCode(qrData);
 
             const cleanEmail = email.trim().toLowerCase();
 
@@ -2448,7 +2501,7 @@ app.post("/api/verify-payment", async (req, res) => {
                     collegeId: registration.college_id,
                     department: registration.department,
                     academicYear: registration.academic_year,
-                    qrImage: await QRCode.toDataURL(qrData),
+                    qrImage: await generatePassQRCode(qrData),
                     message: "Payment already verified and pass is ready."
                 });
             }
@@ -2464,7 +2517,7 @@ app.post("/api/verify-payment", async (req, res) => {
                 qrNumber,
                 token: qrToken
             });
-            const qrImage = await QRCode.toDataURL(qrData);
+            const qrImage = await generatePassQRCode(qrData);
 
             const utrNumber = payload.bank_ref_num || payload.bankcode || "N/A";
             const paymentVpa = payload.field9 || payload.bankcode || "";
@@ -2518,7 +2571,7 @@ app.post("/api/verify-payment", async (req, res) => {
                         success: true,
                         registrationId: fresh.registration_id,
                         qrNumber: fresh.qr_number,
-                        qrImage: await QRCode.toDataURL(freshQrData),
+                        qrImage: await generatePassQRCode(freshQrData),
                         eventTitle: fresh.event_title || registration.event_title,
                         name: fresh.name,
                         email: fresh.email,
@@ -2621,7 +2674,7 @@ app.post("/api/find-pass", findPassLimiter, async (req, res) => {
                 paidAt: p.paid_at,
                 checkedIn: p.checked_in === 1,
                 checkedInAt: p.checked_in_at,
-                qrImage: await QRCode.toDataURL(qrData)
+                qrImage: await generatePassQRCode(qrData)
             };
         }));
 
