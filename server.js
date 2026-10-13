@@ -1458,13 +1458,18 @@ app.get("/api/admin/overview", requireAdmin, (req, res) => {
         `;
         let eligibleQuery = `SELECT COUNT(*) AS total FROM event_eligible_students`;
 
-        if (eventId) {
-            statsQuery += ` WHERE event_id = ${eventId}`;
-            eligibleQuery += ` WHERE event_id = ${eventId}`;
-        }
+        let stats;
+        let eligible;
 
-        const stats = db.prepare(statsQuery).get();
-        const eligible = db.prepare(eligibleQuery).get();
+        if (eventId && !Number.isNaN(eventId)) {
+            statsQuery += " WHERE event_id = ?";
+            eligibleQuery += " WHERE event_id = ?";
+            stats = db.prepare(statsQuery).get(eventId);
+            eligible = db.prepare(eligibleQuery).get(eventId);
+        } else {
+            stats = db.prepare(statsQuery).get();
+            eligible = db.prepare(eligibleQuery).get();
+        }
 
         const totalEvents = db.prepare("SELECT COUNT(*) AS count FROM events").get().count;
 
@@ -1735,6 +1740,12 @@ app.get("/api/admin/backup-db", requireAdmin, (req, res) => {
     try {
         if (!fs.existsSync(DB_PATH)) {
             return res.status(404).json({ success: false, message: "Database file not found." });
+        }
+        // Force WAL flush so backup captures all latest live transactions
+        try {
+            db.pragma("wal_checkpoint(TRUNCATE)");
+        } catch (e) {
+            console.warn("WAL checkpoint warning:", e.message);
         }
         const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
         res.download(DB_PATH, `eesa_backup_${timestamp}.db`);
@@ -2390,6 +2401,18 @@ app.post("/api/verify-payment", async (req, res) => {
                 return res.status(404).json({ success: false, message: "Registration record for this transaction was not found." });
             }
 
+            // Amount tampering defense: ensure paid amount matches fee
+            if (registration.payment_amount > 0) {
+                const expectedAmount = (registration.payment_amount / 100).toFixed(2);
+                const receivedAmount = parseFloat(payload.amount || "0").toFixed(2);
+                if (expectedAmount !== receivedAmount) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Payment amount mismatch: Expected ₹${expectedAmount}, received ₹${receivedAmount}. Transaction flagged.`
+                    });
+                }
+            }
+
             // Replay defense: verify mihpayid was not used already
             if (payload.mihpayid) {
                 const duplicatePayment = db.prepare(`
@@ -2447,7 +2470,7 @@ app.post("/api/verify-payment", async (req, res) => {
             const paymentVpa = payload.field9 || payload.bankcode || "";
             const paymentBank = payload.mode || "PayU";
 
-            db.prepare(`
+            const updateResult = db.prepare(`
                 UPDATE registrations
                 SET registration_id = ?,
                     qr_number = ?,
@@ -2473,6 +2496,39 @@ app.post("/api/verify-payment", async (req, res) => {
                 paymentBank,
                 registration.id
             );
+
+            // Concurrency race condition defense: Another worker (e.g. SURL redirect/callback) committed first
+            if (updateResult.changes === 0) {
+                const fresh = db.prepare(`
+                    SELECT r.*, e.title AS event_title
+                    FROM registrations r
+                    LEFT JOIN events e ON e.id = r.event_id
+                    WHERE r.id = ?
+                `).get(registration.id);
+
+                if (fresh && fresh.payment_status === "paid") {
+                    const freshQrData = JSON.stringify({
+                        eventId: fresh.event_id,
+                        registrationId: fresh.registration_id,
+                        qrNumber: fresh.qr_number,
+                        token: fresh.qr_token
+                    });
+
+                    return res.json({
+                        success: true,
+                        registrationId: fresh.registration_id,
+                        qrNumber: fresh.qr_number,
+                        qrImage: await QRCode.toDataURL(freshQrData),
+                        eventTitle: fresh.event_title || registration.event_title,
+                        name: fresh.name,
+                        email: fresh.email,
+                        collegeId: fresh.college_id,
+                        department: fresh.department,
+                        academicYear: fresh.academic_year,
+                        message: `Payment confirmed for "${fresh.event_title || registration.event_title}"! Entry pass is generated.`
+                    });
+                }
+            }
 
             return res.json({
                 success: true,
@@ -2709,6 +2765,15 @@ app.all(["/api/payu/callback", "/api/payu/success", "/api/payu/failure"], async 
                 });
                 qrImage = await QRCode.toDataURL(qrData);
             } else {
+                // Verify amount
+                if (existing.payment_amount > 0) {
+                    const expectedAmount = (existing.payment_amount / 100).toFixed(2);
+                    const receivedAmount = parseFloat(payload.amount || "0").toFixed(2);
+                    if (expectedAmount !== receivedAmount) {
+                        return res.status(400).send("Payment amount mismatch detected. Transaction flagged.");
+                    }
+                }
+
                 registrationId = "EESA-" + crypto.randomUUID().slice(0, 8).toUpperCase();
                 qrNumber = "QR-" + crypto.randomUUID().toUpperCase();
                 const qrToken = crypto.randomBytes(32).toString("hex");
@@ -2721,7 +2786,7 @@ app.all(["/api/payu/callback", "/api/payu/success", "/api/payu/failure"], async 
                 });
                 qrImage = await QRCode.toDataURL(qrData);
 
-                db.prepare(`
+                const updateRes = db.prepare(`
                     UPDATE registrations
                     SET registration_id = ?,
                         qr_number = ?,
@@ -2747,6 +2812,22 @@ app.all(["/api/payu/callback", "/api/payu/success", "/api/payu/failure"], async 
                     payload.mode || "PayU",
                     existing.id
                 );
+
+                if (updateRes.changes === 0) {
+                    // Concurrent handler (verify-payment) committed right beforehand
+                    const fresh = db.prepare("SELECT * FROM registrations WHERE id = ?").get(existing.id);
+                    if (fresh && fresh.payment_status === "paid") {
+                        registrationId = fresh.registration_id;
+                        qrNumber = fresh.qr_number;
+                        const freshQrData = JSON.stringify({
+                            eventId: fresh.event_id,
+                            registrationId: fresh.registration_id,
+                            qrNumber: fresh.qr_number,
+                            token: fresh.qr_token
+                        });
+                        qrImage = await QRCode.toDataURL(freshQrData);
+                    }
+                }
             }
         } else if (isSuccess) {
             registrationId = "EESA-PAYU-" + crypto.randomUUID().slice(0, 8).toUpperCase();
